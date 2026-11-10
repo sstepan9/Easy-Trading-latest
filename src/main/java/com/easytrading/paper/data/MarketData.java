@@ -264,6 +264,11 @@ public class MarketData {
         return totalSales;
     }
 
+    /** Used only by crash recovery to restore a journaled pre-transaction snapshot. */
+    public synchronized void restoreTotalSales(long value) {
+        totalSales = Math.max(0L, value);
+    }
+
     @SuppressWarnings("deprecation")
     public synchronized void load() {
         if (!Files.exists(file)) return;
@@ -408,7 +413,7 @@ public class MarketData {
         return single;
     }
 
-    public synchronized void save() {
+    public synchronized boolean save() {
         try {
             Files.createDirectories(file.getParent());
             JsonObject root = new JsonObject();
@@ -448,8 +453,10 @@ public class MarketData {
             }
             root.add("purchaseOrders", purchaseArr);
             DataFileUtil.writeStringAtomic(file, GSON.toJson(root));
-        } catch (IOException e) {
+            return true;
+        } catch (IOException | RuntimeException e) {
             logger.warning("Could not save market data: " + e.getMessage());
+            return false;
         }
     }
 }

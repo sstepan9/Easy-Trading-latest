@@ -53,6 +53,11 @@ public class EasyTradingPlugin extends JavaPlugin {
     private TransactionHistoryData transactionHistory;
     private MarketNotifyData marketNotify;
     private MarketDeliveryData marketDeliveries;
+<<<<<<< Updated upstream
+=======
+    private MarketTransactionJournal marketTransactionJournal;
+    private HudPreferencesData hudPreferences;
+>>>>>>> Stashed changes
 
     private final Map<UUID, PendingSale> pendingSales = new ConcurrentHashMap<>();
     private final Map<UUID, PendingBankTrade> pendingBank = new ConcurrentHashMap<>();
@@ -103,7 +108,17 @@ public class EasyTradingPlugin extends JavaPlugin {
         bankState = new MarketBankState(dataFolder);
         transactionHistory = new TransactionHistoryData(dataFolder);
         marketNotify = new MarketNotifyData(dataFolder);
+<<<<<<< Updated upstream
         marketDeliveries = new MarketDeliveryData(dataFolder);
+=======
+        marketDeliveries = new MarketDeliveryData(dataFolder, getLogger());
+        marketTransactionJournal = new MarketTransactionJournal(dataFolder, getLogger());
+        hudPreferences = new HudPreferencesData(dataFolder);
+>>>>>>> Stashed changes
+
+        // Resolve a cross-file listing purchase before commands/listeners make
+        // the economy available. See MarketTransactionJournal for ordering.
+        marketTransactionJournal.recover(economy, marketData, marketDeliveries);
 
         marketConfig.ensureLoaded();
         bankConfig.ensureLoaded();
@@ -1512,13 +1527,13 @@ public class EasyTradingPlugin extends JavaPlugin {
     public void handleBuyConfirm(Player player, boolean confirmed, int listingId) {
         if (!confirmed) return;
 
-        Optional<MarketData.Listing> removedOpt = marketData.remove(listingId);
-        if (removedOpt.isEmpty()) {
+        Optional<MarketData.Listing> listingOpt = marketData.getListing(listingId);
+        if (listingOpt.isEmpty()) {
             sendMessage(player, trc("listing.already_sold", NamedTextColor.RED));
             return;
         }
 
-        MarketData.Listing listing = removedOpt.get();
+        MarketData.Listing listing = listingOpt.get();
         if (listing.stack == null || Items.isEmpty(listing.stack) || listing.stack.getAmount() <= 0
                 || listing.price <= 0) {
             marketData.putBack(listing);
@@ -1526,6 +1541,7 @@ public class EasyTradingPlugin extends JavaPlugin {
             return;
         }
         if (listing.seller.equals(player.getUniqueId())) {
+            marketData.remove(listingId);
             // Return item to seller
             Map<Integer, ItemStack> leftover = player.getInventory().addItem(listing.stack.clone());
             if (!leftover.isEmpty()) {
@@ -1544,14 +1560,21 @@ public class EasyTradingPlugin extends JavaPlugin {
 
         long balance = economy.get(player.getUniqueId());
         if (balance < listing.price) {
-            marketData.putBack(listing);
             sendMessage(player, trc("error.not_enough_funds", NamedTextColor.RED));
             return;
         }
 
-        if (!canFitInInventory(player, listing.stack)) {
-            marketData.putBack(listing);
-            sendMessage(player, trc("error.no_inventory_space", NamedTextColor.RED));
+        long sellerBalance = economy.get(listing.seller);
+        if (!marketTransactionJournal.beginListingPurchase(listing, player.getUniqueId(), balance, sellerBalance,
+                marketData.getTotalSales())) {
+            sendMessage(player, trc("error.transaction_failed", NamedTextColor.RED));
+            return;
+        }
+
+        Optional<MarketData.Listing> removedOpt = marketData.remove(listingId);
+        if (removedOpt.isEmpty()) {
+            marketTransactionJournal.complete();
+            sendMessage(player, trc("listing.already_sold", NamedTextColor.RED));
             return;
         }
 
@@ -1562,6 +1585,7 @@ public class EasyTradingPlugin extends JavaPlugin {
                 player.getUniqueId(), listing.seller, listing.price);
         if (transfer != EconomyData.MutationResult.SUCCESS) {
             marketData.putBack(listing);
+            marketTransactionJournal.complete();
             if (transfer == EconomyData.MutationResult.OVERFLOW) {
                 sendMessage(player, trc("error.balance_overflow", NamedTextColor.RED));
             } else {
@@ -1570,14 +1594,29 @@ public class EasyTradingPlugin extends JavaPlugin {
             return;
         }
 
-        Map<Integer, ItemStack> leftover = player.getInventory().addItem(listing.stack.clone());
-        if (!leftover.isEmpty()) {
-            for (ItemStack item : leftover.values()) {
-                marketDeliveries.add(player.getUniqueId(), item);
-            }
-        }
-
         marketData.addSale(listing.price);
+
+        // The write-ahead journal remains PREPARED until both independent
+        // files are durable. A restart before COMMITTED restores this exact
+        // pre-purchase snapshot rather than leaving money/listing mismatched.
+        if (!marketData.save() || !economy.save()) {
+            marketTransactionJournal.recover(economy, marketData, marketDeliveries);
+            sendMessage(player, trc("error.transaction_failed", NamedTextColor.RED));
+            return;
+        }
+        if (!marketTransactionJournal.markCommitted()) {
+            marketTransactionJournal.recover(economy, marketData, marketDeliveries);
+            sendMessage(player, trc("error.transaction_failed", NamedTextColor.RED));
+            return;
+        }
+        // Queue before attempting an inventory insertion. The journal's token
+        // makes retries after a crash idempotent.
+        if (!marketTransactionJournal.queueCommittedDelivery(marketDeliveries)) {
+            sendMessage(player, trc("error.transaction_failed", NamedTextColor.RED));
+            return;
+        }
+        marketTransactionJournal.complete();
+        deliverQueuedItems(player);
 
         String itemName = MarketGui.getItemName(listing.stack);
         int count = listing.stack.getAmount();
@@ -1598,9 +1637,6 @@ public class EasyTradingPlugin extends JavaPlugin {
         transactionHistory.record(player.getUniqueId(), "BUY", itemName, count, -listing.price, sellerName);
         transactionHistory.record(listing.seller, "SELL_INCOME", itemName, count, listing.price, player.getName());
 
-        marketData.save();
-        economy.save();
-        marketDeliveries.save();
         transactionHistory.save();
         refreshAllMarketGuis();
     }
