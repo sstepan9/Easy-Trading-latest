@@ -525,7 +525,11 @@ public class TradeSession {
                 queued.add(item.clone());
             }
         }
-        return returned && persistQueued(owner, queued);
+        // Always persist overflow/offline items. Using `returned && ...` here
+        // skips persistence exactly when a queue is needed due to Java's
+        // short-circuit evaluation, permanently losing cleared escrow items.
+        boolean queuedPersisted = persistQueued(owner, queued);
+        return returned && queuedPersisted;
     }
 
     private boolean deliverItems(Player recipient, UUID recipientId, List<ItemStack> items) {
@@ -550,7 +554,10 @@ public class TradeSession {
                 queued.add(item.clone());
             }
         }
-        return verified && persistQueued(recipientId, queued);
+        // See returnItems(): delivery overflow must be persisted even when the
+        // direct inventory insertion did not fully succeed.
+        boolean queuedPersisted = persistQueued(recipientId, queued);
+        return verified && queuedPersisted;
     }
 
     private void queueLeftover(ItemStack item, List<ItemStack> queued) {

@@ -17,6 +17,7 @@ public class EconomyData {
     private final Map<UUID, Long> balances = new ConcurrentHashMap<>();
     private final Path file;
     private final Logger logger;
+    private boolean loadFailed;
 
     /**
      * Result of a checked balance mutation.  Economy operations are performed
@@ -196,6 +197,7 @@ public class EconomyData {
             String json = Files.readString(file, StandardCharsets.UTF_8);
             JsonObject root = JsonParser.parseString(json).getAsJsonObject();
             balances.clear();
+            boolean corruptEntry = false;
             for (Map.Entry<String, JsonElement> entry : root.entrySet()) {
                 try {
                     UUID uuid = UUID.fromString(entry.getKey());
@@ -209,12 +211,24 @@ public class EconomyData {
                 } catch (Exception entryFailure) {
                     logger.warning("Skipping corrupt economy balance for '" + entry.getKey()
                             + "': " + entryFailure.getMessage());
+                    corruptEntry = true;
                 }
+            }
+            if (corruptEntry) {
+                loadFailed = true;
+                DataFileUtil.backupCorrupted(file, logger,
+                        new IllegalArgumentException("one or more economy balances could not be decoded"));
             }
         } catch (Exception e) {
             balances.clear();
+            loadFailed = true;
             DataFileUtil.backupCorrupted(file, logger, e);
         }
+    }
+
+    /** A corrupt economy file must stop the plugin rather than reset balances to zero. */
+    public synchronized boolean hasLoadFailure() {
+        return loadFailed;
     }
 
     public synchronized boolean save() {

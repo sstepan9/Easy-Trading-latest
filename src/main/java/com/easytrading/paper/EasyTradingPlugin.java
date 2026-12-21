@@ -4,6 +4,7 @@ import com.easytrading.paper.command.MarketCommand;
 import com.easytrading.paper.data.*;
 import com.easytrading.paper.gui.ConfirmationGui;
 import com.easytrading.paper.gui.MarketGui;
+import com.easytrading.paper.gui.PlayerConfigGui;
 import com.easytrading.paper.gui.PurchaseSetupGui;
 import com.easytrading.paper.gui.PlayerConfigGui;
 import com.easytrading.paper.listener.PlayerListener;
@@ -54,6 +55,7 @@ public class EasyTradingPlugin extends JavaPlugin {
     private TransactionHistoryData transactionHistory;
     private MarketNotifyData marketNotify;
     private MarketDeliveryData marketDeliveries;
+    private MarketTransactionJournal marketTransactionJournal;
     private HudPreferencesData hudPreferences;
 
     private final Map<UUID, PendingSale> pendingSales = new ConcurrentHashMap<>();
@@ -84,6 +86,7 @@ public class EasyTradingPlugin extends JavaPlugin {
     private PlatformScheduler.TaskHandle saveTask;
     private PlatformScheduler.TaskHandle cleanupTask;
     private PlatformScheduler.TaskHandle tradeCleanupTask;
+    private boolean initialized;
 
     @Override
     public void onEnable() {
@@ -106,6 +109,27 @@ public class EasyTradingPlugin extends JavaPlugin {
         bankState = new MarketBankState(dataFolder);
         transactionHistory = new TransactionHistoryData(dataFolder);
         marketNotify = new MarketNotifyData(dataFolder);
+        marketDeliveries = new MarketDeliveryData(dataFolder, getLogger());
+        marketTransactionJournal = new MarketTransactionJournal(dataFolder, getLogger());
+        hudPreferences = new HudPreferencesData(dataFolder);
+
+        // A malformed persistence file may represent real coins or items. Do
+        // not continue with an empty in-memory replacement: that would allow
+        // the next autosave to destroy the only recoverable copy.
+        if (economy.hasLoadFailure() || marketData.hasLoadFailure() || marketDeliveries.hasLoadFailure()) {
+            getLogger().severe("EasyTrading disabled: economy, market, or delivery data could not be loaded. "
+                    + "Recover the .corrupted-* backup before restarting.");
+            getServer().getPluginManager().disablePlugin(this);
+            return;
+        }
+
+        // Resolve a cross-file listing purchase before commands/listeners make
+        // the economy available. See MarketTransactionJournal for ordering.
+        if (!marketTransactionJournal.recover(economy, marketData, marketDeliveries)) {
+            getLogger().severe("EasyTrading disabled: a market transaction could not be recovered.");
+            getServer().getPluginManager().disablePlugin(this);
+            return;
+        }
         marketDeliveries = new MarketDeliveryData(dataFolder);
         hudPreferences = new HudPreferencesData(dataFolder);
 
@@ -160,11 +184,16 @@ public class EasyTradingPlugin extends JavaPlugin {
             startPlayerHudTask(player);
         }
 
+        initialized = true;
         getLogger().info("EasyTrading Paper plugin enabled!");
     }
 
     @Override
     public void onDisable() {
+        if (!initialized) {
+            instance = null;
+            return;
+        }
         if (saveTask != null) saveTask.cancel();
         if (cleanupTask != null) cleanupTask.cancel();
         if (tradeCleanupTask != null) tradeCleanupTask.cancel();
@@ -414,6 +443,7 @@ public class EasyTradingPlugin extends JavaPlugin {
         }
         notify.markSeen(player.getUniqueId(), currentVersion);
         startPlayerHudTask(player);
+        renderBalanceHud(player, hudHidden.contains(player.getUniqueId()));
         deliverQueuedItems(player);
     }
 
@@ -827,6 +857,163 @@ public class EasyTradingPlugin extends JavaPlugin {
 
     // ── HUD ──
 
+    private void renderBalanceHud(Player player, boolean hidden) {
+        HudMode mode = getPlayerHudMode(player);
+        if (hidden || mode == HudMode.NONE) {
+            clearBalanceHud(player);
+            return;
+        }
+        Component balance = Component.text(tr("hud.balance", formatBalance(player, economy.get(player.getUniqueId()))))
+                .color(NamedTextColor.GOLD);
+        if (mode == HudMode.TAB_FOOTER) {
+            removeBossBar(player);
+            player.setPlayerListFooter("\n" + AdventureSupport.legacy(balance) + "\n");
+            return;
+        }
+        player.setPlayerListFooter(null);
+        BossBar bar = playerBossBars.get(player.getUniqueId());
+        if (bar == null) {
+            bar = BossBar.bossBar(balance, 1.0f, BossBar.Color.YELLOW, BossBar.Overlay.PROGRESS);
+            playerBossBars.put(player.getUniqueId(), bar);
+            showBossBar(player, bar);
+        } else {
+            bar.name(balance);
+        }
+    }
+
+    private void clearBalanceHud(Player player) {
+        player.setPlayerListFooter(null);
+        removeBossBar(player);
+    }
+
+    private void removeBossBar(Player player) {
+        BossBar bar = playerBossBars.remove(player.getUniqueId());
+        if (bar != null) hideBossBar(player, bar);
+    }
+
+    public HudMode getPlayerHudMode(Player player) {
+        if (player != null && hudPreferences != null) {
+            Optional<String> saved = hudPreferences.getHudMode(player.getUniqueId());
+            if (saved.isPresent()) return HudMode.fromConfig(saved.get());
+        }
+        return HudMode.fromConfig(getConfig().getString("hud.mode", "tab-footer"));
+    }
+
+    public void setPlayerHudMode(Player player, HudMode mode) {
+        if (player == null || mode == null || mode == HudMode.NONE) return;
+        hudPreferences.setHudMode(player.getUniqueId(), mode.configValue());
+        hudPreferences.save();
+        renderBalanceHud(player, hudHidden.contains(player.getUniqueId()));
+    }
+
+    public NumberFormatMode getPlayerNumberFormat(Player player) {
+        if (player != null && hudPreferences != null) {
+            Optional<String> saved = hudPreferences.getNumberFormat(player.getUniqueId());
+            if (saved.isPresent()) return NumberFormatMode.fromConfig(saved.get());
+        }
+        return NumberFormatMode.fromConfig(getConfig().getString("hud.number-format", "grouped"));
+    }
+
+    public void setPlayerNumberFormat(Player player, NumberFormatMode format) {
+        if (player == null || format == null) return;
+        hudPreferences.setNumberFormat(player.getUniqueId(), format.configValue());
+        hudPreferences.save();
+        renderBalanceHud(player, hudHidden.contains(player.getUniqueId()));
+    }
+
+    public String formatBalance(Player player, long value) {
+        return getPlayerNumberFormat(player).format(value);
+    }
+
+    public TradeRequestMode getTradeRequestMode(Player player) {
+        if (player != null && hudPreferences != null) {
+            Optional<String> saved = hudPreferences.getTradeRequestMode(player.getUniqueId());
+            if (saved.isPresent()) return TradeRequestMode.fromConfig(saved.get());
+        }
+        return TradeRequestMode.fromConfig(getConfig().getString("trade.request-mode", "all"));
+    }
+
+    public void setTradeRequestMode(Player player, TradeRequestMode mode) {
+        if (player == null || mode == null) return;
+        hudPreferences.setTradeRequestMode(player.getUniqueId(), mode.configValue());
+        hudPreferences.save();
+    }
+
+    public boolean canReceiveTradeRequest(Player target, Player sender) {
+        if (target == null || sender == null) return false;
+        TradeRequestMode mode = getTradeRequestMode(target);
+        if (mode == TradeRequestMode.NONE) return false;
+        if (mode == TradeRequestMode.ALL) return true;
+        if (!target.getWorld().equals(sender.getWorld())) return false;
+        return target.getLocation().distanceSquared(sender.getLocation()) <= (double) mode.radius() * mode.radius();
+    }
+
+    public enum HudMode {
+        TAB_FOOTER, BOSS_BAR, NONE;
+
+        public String configValue() {
+            return switch (this) {
+                case TAB_FOOTER -> "tab-footer";
+                case BOSS_BAR -> "boss-bar";
+                case NONE -> "none";
+            };
+        }
+
+        private static HudMode fromConfig(String value) {
+            if (value == null) return TAB_FOOTER;
+            return switch (value.trim().toLowerCase(Locale.ROOT)) {
+                case "boss-bar", "bossbar" -> BOSS_BAR;
+                case "none", "off", "disabled" -> NONE;
+                default -> TAB_FOOTER;
+            };
+        }
+    }
+
+    public enum NumberFormatMode {
+        GROUPED("grouped"), COMPACT("compact");
+
+        private final String configValue;
+        NumberFormatMode(String configValue) { this.configValue = configValue; }
+        public String configValue() { return configValue; }
+        public String example() { return format(12_450); }
+        public String format(long value) {
+            if (this == GROUPED) return String.format(Locale.ROOT, "%,d", value);
+            double absolute = Math.abs((double) value);
+            if (absolute < 1_000) return Long.toString(value);
+            String suffix;
+            double divisor;
+            if (absolute >= 1_000_000_000) { suffix = "B"; divisor = 1_000_000_000d; }
+            else if (absolute >= 1_000_000) { suffix = "M"; divisor = 1_000_000d; }
+            else { suffix = "K"; divisor = 1_000d; }
+            double scaled = value / divisor;
+            return String.format(Locale.ROOT, scaled >= 100 ? "%.0f%s" : "%.1f%s", scaled, suffix);
+        }
+        private static NumberFormatMode fromConfig(String value) {
+            return "compact".equalsIgnoreCase(value) ? COMPACT : GROUPED;
+        }
+    }
+
+    public enum TradeRequestMode {
+        ALL("all", 0), RADIUS_50("radius-50", 50), RADIUS_100("radius-100", 100),
+        RADIUS_150("radius-150", 150), NONE("none", 0);
+
+        private final String configValue;
+        private final int radius;
+        TradeRequestMode(String configValue, int radius) { this.configValue = configValue; this.radius = radius; }
+        public String configValue() { return configValue; }
+        public int radius() { return radius; }
+        private static TradeRequestMode fromConfig(String value) {
+            if (value == null) return ALL;
+            return switch (value.toLowerCase(Locale.ROOT)) {
+                case "radius-50" -> RADIUS_50;
+                case "radius-100" -> RADIUS_100;
+                case "radius-150" -> RADIUS_150;
+                case "none" -> NONE;
+                default -> ALL;
+            };
+        }
+    }
+
     public void setHudHidden(Player player, boolean hidden) {
         if (hidden) {
             hudHidden.add(player.getUniqueId());
@@ -1107,8 +1294,16 @@ public class EasyTradingPlugin extends JavaPlugin {
 
         sendMessage(player, trc("purchase_order.created", NamedTextColor.GREEN, order.id,
                 MarketGui.getItemName(order.stack), order.amount, order.totalPrice));
-        marketData.save();
-        economy.save();
+        boolean marketSaved = marketData.save();
+        boolean economySaved = economy.save();
+        if (!marketSaved || !economySaved) {
+            marketData.removePurchaseOrder(order.id);
+            economy.tryDeposit(player.getUniqueId(), order.totalPrice);
+            marketData.save();
+            economy.save();
+            sendMessage(player, trc("error.transaction_failed", NamedTextColor.RED));
+            return;
+        }
         transactionHistory.save();
         refreshAllMarketGuis();
     }
@@ -1320,7 +1515,9 @@ public class EasyTradingPlugin extends JavaPlugin {
             restore.setAmount(chunk);
             Map<Integer, ItemStack> leftover = player.getInventory().addItem(restore.clone());
             for (ItemStack item : leftover.values()) {
-                player.getWorld().dropItemNaturally(player.getLocation(), item);
+                // Keep rollback items in the durable queue. A world drop can
+                // be lost to death, chunk unload, or another plugin.
+                marketDeliveries.add(player.getUniqueId(), item);
             }
             int left = 0;
             for (ItemStack item : leftover.values()) {
@@ -1331,6 +1528,7 @@ public class EasyTradingPlugin extends JavaPlugin {
                 break;
             }
         }
+        marketDeliveries.save();
     }
 
     // ── Trade Confirmation Handlers ──
@@ -1687,13 +1885,13 @@ public class EasyTradingPlugin extends JavaPlugin {
     public void handleBuyConfirm(Player player, boolean confirmed, int listingId) {
         if (!confirmed) return;
 
-        Optional<MarketData.Listing> removedOpt = marketData.remove(listingId);
-        if (removedOpt.isEmpty()) {
+        Optional<MarketData.Listing> listingOpt = marketData.getListing(listingId);
+        if (listingOpt.isEmpty()) {
             sendMessage(player, trc("listing.already_sold", NamedTextColor.RED));
             return;
         }
 
-        MarketData.Listing listing = removedOpt.get();
+        MarketData.Listing listing = listingOpt.get();
         if (listing.stack == null || Items.isEmpty(listing.stack) || listing.stack.getAmount() <= 0
                 || listing.price <= 0) {
             marketData.putBack(listing);
@@ -1701,6 +1899,7 @@ public class EasyTradingPlugin extends JavaPlugin {
             return;
         }
         if (listing.seller.equals(player.getUniqueId())) {
+            marketData.remove(listingId);
             // Return item to seller
             Map<Integer, ItemStack> leftover = player.getInventory().addItem(listing.stack.clone());
             if (!leftover.isEmpty()) {
@@ -1719,14 +1918,21 @@ public class EasyTradingPlugin extends JavaPlugin {
 
         long balance = economy.get(player.getUniqueId());
         if (balance < listing.price) {
-            marketData.putBack(listing);
             sendMessage(player, trc("error.not_enough_funds", NamedTextColor.RED));
             return;
         }
 
-        if (!canFitInInventory(player, listing.stack)) {
-            marketData.putBack(listing);
-            sendMessage(player, trc("error.no_inventory_space", NamedTextColor.RED));
+        long sellerBalance = economy.get(listing.seller);
+        if (!marketTransactionJournal.beginListingPurchase(listing, player.getUniqueId(), balance, sellerBalance,
+                marketData.getTotalSales())) {
+            sendMessage(player, trc("error.transaction_failed", NamedTextColor.RED));
+            return;
+        }
+
+        Optional<MarketData.Listing> removedOpt = marketData.remove(listingId);
+        if (removedOpt.isEmpty()) {
+            marketTransactionJournal.complete();
+            sendMessage(player, trc("listing.already_sold", NamedTextColor.RED));
             return;
         }
 
@@ -1737,6 +1943,7 @@ public class EasyTradingPlugin extends JavaPlugin {
                 player.getUniqueId(), listing.seller, listing.price);
         if (transfer != EconomyData.MutationResult.SUCCESS) {
             marketData.putBack(listing);
+            marketTransactionJournal.complete();
             if (transfer == EconomyData.MutationResult.OVERFLOW) {
                 sendMessage(player, trc("error.balance_overflow", NamedTextColor.RED));
             } else {
@@ -1745,14 +1952,29 @@ public class EasyTradingPlugin extends JavaPlugin {
             return;
         }
 
-        Map<Integer, ItemStack> leftover = player.getInventory().addItem(listing.stack.clone());
-        if (!leftover.isEmpty()) {
-            for (ItemStack item : leftover.values()) {
-                marketDeliveries.add(player.getUniqueId(), item);
-            }
-        }
-
         marketData.addSale(listing.price);
+
+        // The write-ahead journal remains PREPARED until both independent
+        // files are durable. A restart before COMMITTED restores this exact
+        // pre-purchase snapshot rather than leaving money/listing mismatched.
+        if (!marketData.save() || !economy.save()) {
+            marketTransactionJournal.recover(economy, marketData, marketDeliveries);
+            sendMessage(player, trc("error.transaction_failed", NamedTextColor.RED));
+            return;
+        }
+        if (!marketTransactionJournal.markCommitted()) {
+            marketTransactionJournal.recover(economy, marketData, marketDeliveries);
+            sendMessage(player, trc("error.transaction_failed", NamedTextColor.RED));
+            return;
+        }
+        // Queue before attempting an inventory insertion. The journal's token
+        // makes retries after a crash idempotent.
+        if (!marketTransactionJournal.queueCommittedDelivery(marketDeliveries)) {
+            sendMessage(player, trc("error.transaction_failed", NamedTextColor.RED));
+            return;
+        }
+        marketTransactionJournal.complete();
+        deliverQueuedItems(player);
 
         String itemName = MarketGui.getItemName(listing.stack);
         int count = listing.stack.getAmount();
@@ -1773,9 +1995,6 @@ public class EasyTradingPlugin extends JavaPlugin {
         transactionHistory.record(player.getUniqueId(), "BUY", itemName, count, -listing.price, sellerName);
         transactionHistory.record(listing.seller, "SELL_INCOME", itemName, count, listing.price, player.getName());
 
-        marketData.save();
-        economy.save();
-        marketDeliveries.save();
         transactionHistory.save();
         refreshAllMarketGuis();
     }

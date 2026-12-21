@@ -17,9 +17,14 @@ import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.HashSet;
 import java.util.UUID;
+import java.util.logging.Logger;
 
 /**
  * Pending market deliveries for purchase orders.
@@ -28,10 +33,18 @@ public class MarketDeliveryData {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
     private final Map<UUID, List<ItemStack>> deliveries = new HashMap<>();
+    private final Set<String> transactionIds = new HashSet<>();
     private final Path file;
+    private final Logger logger;
+    private boolean loadFailed;
 
     public MarketDeliveryData(Path dataFolder) {
+        this(dataFolder, Logger.getLogger(MarketDeliveryData.class.getName()));
+    }
+
+    public MarketDeliveryData(Path dataFolder, Logger logger) {
         this.file = dataFolder.resolve("market-deliveries.json");
+        this.logger = Objects.requireNonNull(logger, "logger");
         load();
     }
 
@@ -43,6 +56,25 @@ public class MarketDeliveryData {
         for (ItemStack split : splitStack(stack)) {
             items.add(split);
         }
+    }
+
+    /** Adds an item at most once for a durable cross-file transaction ID. */
+    public synchronized boolean addOnce(String transactionId, UUID playerId, ItemStack stack) {
+        if (transactionId == null || transactionId.isBlank() || transactionIds.contains(transactionId)) {
+            return false;
+        }
+        if (playerId == null || !isValidStack(stack)) {
+            return false;
+        }
+        add(playerId, stack);
+        transactionIds.add(transactionId);
+        // Keep the marker set bounded while retaining plenty of crash-recovery history.
+        while (transactionIds.size() > 10_000) {
+            Iterator<String> iterator = transactionIds.iterator();
+            iterator.next();
+            iterator.remove();
+        }
+        return true;
     }
 
     public synchronized List<ItemStack> get(UUID playerId) {
@@ -84,12 +116,37 @@ public class MarketDeliveryData {
         return items != null && !items.isEmpty();
     }
 
+    /** Removes one queued stack equal to {@code stack}; used to roll back a failed commit. */
+    public synchronized boolean removeOne(UUID playerId, ItemStack stack) {
+        if (playerId == null || !isValidStack(stack)) return false;
+        List<ItemStack> items = deliveries.get(playerId);
+        if (items == null) return false;
+        for (int i = 0; i < items.size(); i++) {
+            ItemStack queued = items.get(i);
+            if (queued.isSimilar(stack) && queued.getAmount() == stack.getAmount()) {
+                items.remove(i);
+                if (items.isEmpty()) deliveries.remove(playerId);
+                return true;
+            }
+        }
+        return false;
+    }
+
     public synchronized void load() {
         if (!Files.exists(file)) return;
         try {
             String json = Files.readString(file, StandardCharsets.UTF_8);
             JsonObject root = JsonParser.parseString(json).getAsJsonObject();
-            deliveries.clear();
+            Map<UUID, List<ItemStack>> loaded = new HashMap<>();
+            Set<String> loadedTransactionIds = new HashSet<>();
+            boolean corruptEntry = false;
+            if (root.has("__transactions") && root.get("__transactions").isJsonArray()) {
+                for (JsonElement transaction : root.getAsJsonArray("__transactions")) {
+                    if (transaction.isJsonPrimitive()) {
+                        loadedTransactionIds.add(transaction.getAsString());
+                    }
+                }
+            }
             for (Map.Entry<String, JsonElement> entry : root.entrySet()) {
                 UUID playerId;
                 try {
@@ -112,16 +169,36 @@ public class MarketDeliveryData {
                             items.add(decoded);
                         }
                     } catch (Exception ignored) {
-                        // Skip corrupted legacy delivery entries instead of aborting the whole file load.
+                        // Keep valid entries available, but preserve the
+                        // source file before a later save drops this entry.
+                        corruptEntry = true;
                     }
                 }
                 if (!items.isEmpty()) {
-                    deliveries.put(playerId, items);
+                    loaded.put(playerId, items);
                 }
             }
+            deliveries.clear();
+            deliveries.putAll(loaded);
+            transactionIds.clear();
+            transactionIds.addAll(loadedTransactionIds);
+            if (corruptEntry) {
+                loadFailed = true;
+                DataFileUtil.backupCorrupted(file, logger,
+                        new IllegalArgumentException("one or more delivery entries could not be decoded"));
+            }
         } catch (Exception e) {
-            e.printStackTrace();
+            // Do not allow onDisable()/autosave to silently replace a damaged
+            // delivery queue with an empty file. Keep a recoverable copy first.
+            deliveries.clear();
+            loadFailed = true;
+            DataFileUtil.backupCorrupted(file, logger, e);
         }
+    }
+
+    /** A corrupt delivery queue must never be replaced with an empty queue. */
+    public synchronized boolean hasLoadFailure() {
+        return loadFailed;
     }
 
     public synchronized boolean save() {
@@ -137,10 +214,15 @@ public class MarketDeliveryData {
                 }
                 root.add(entry.getKey().toString(), array);
             }
+            JsonArray transactionArray = new JsonArray();
+            for (String transactionId : transactionIds) {
+                transactionArray.add(transactionId);
+            }
+            root.add("__transactions", transactionArray);
             DataFileUtil.writeStringAtomic(file, GSON.toJson(root));
             return true;
-        } catch (IOException e) {
-            e.printStackTrace();
+        } catch (IOException | RuntimeException e) {
+            logger.warning("Could not save market deliveries: " + e.getMessage());
             return false;
         }
     }
