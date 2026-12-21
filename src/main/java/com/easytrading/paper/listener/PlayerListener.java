@@ -5,6 +5,7 @@ import com.easytrading.paper.gui.ConfirmationGui;
 import com.easytrading.paper.gui.MarketGui;
 import com.easytrading.paper.gui.PlayerConfigGui;
 import com.easytrading.paper.gui.PurchaseSetupGui;
+import com.easytrading.paper.gui.PlayerConfigGui;
 import com.easytrading.paper.trade.TradeManager;
 import com.easytrading.paper.trade.TradeSession;
 import org.bukkit.Bukkit;
