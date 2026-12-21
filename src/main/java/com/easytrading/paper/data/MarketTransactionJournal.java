@@ -29,6 +29,7 @@ public final class MarketTransactionJournal {
     private final Path file;
     private final Logger logger;
     private PendingListingPurchase pending;
+    private boolean loadFailed;
 
     public MarketTransactionJournal(Path dataFolder, Logger logger) {
         this.file = dataFolder.resolve("market-transaction.json");
@@ -39,7 +40,7 @@ public final class MarketTransactionJournal {
     public synchronized boolean beginListingPurchase(MarketData.Listing listing, UUID buyer,
                                                      long buyerBalanceBefore, long sellerBalanceBefore,
                                                      long totalSalesBefore) {
-        if (listing == null || buyer == null || listing.seller == null || listing.stack == null) {
+        if (pending != null || loadFailed || listing == null || buyer == null || listing.seller == null || listing.stack == null) {
             return false;
         }
         try {
@@ -65,8 +66,11 @@ public final class MarketTransactionJournal {
         if (pending == null || !PREPARED.equals(pending.state)) {
             return false;
         }
-        pending = pending.withState(COMMITTED);
-        return writePending();
+        PendingListingPurchase prepared = pending;
+        pending = prepared.withState(COMMITTED);
+        if (writePending()) return true;
+        pending = prepared;
+        return false;
     }
 
     /** Remove the journal only after the item delivery has been durably queued. */
@@ -85,25 +89,25 @@ public final class MarketTransactionJournal {
      * Restores a pre-commit transaction, or completes a committed transaction
      * by queuing its item. This runs before players can interact with the GUI.
      */
-    public synchronized void recover(EconomyData economy, MarketData market, MarketDeliveryData deliveries) {
+    public synchronized boolean recover(EconomyData economy, MarketData market, MarketDeliveryData deliveries) {
         PendingListingPurchase entry = pending;
         if (entry == null) {
-            return;
+            return !loadFailed;
         }
         ItemStack stack;
         try {
             stack = Items.deserialize(Base64.getDecoder().decode(entry.itemBytes));
         } catch (RuntimeException decodeFailure) {
             logger.severe("Cannot recover market transaction " + entry.id + ": " + decodeFailure.getMessage());
-            return;
+            return false;
         }
 
         if (COMMITTED.equals(entry.state)) {
             if (queueCommittedDelivery(entry, stack, deliveries)) {
                 logger.warning("Recovered committed market purchase " + entry.id + " into the delivery queue.");
-                complete();
+                return complete();
             }
-            return;
+            return false;
         }
 
         // A crash before COMMITTED may have persisted either one of the two
@@ -121,8 +125,9 @@ public final class MarketTransactionJournal {
         boolean marketSaved = market.save();
         if (economySaved && marketSaved) {
             logger.warning("Rolled back unfinished market purchase " + entry.id + ".");
-            complete();
+            return complete();
         }
+        return false;
     }
 
     /** Queue the purchased stack with an idempotency marker after COMMITTED. */
@@ -166,6 +171,7 @@ public final class MarketTransactionJournal {
                     root.get("itemBytes").getAsString());
         } catch (Exception failure) {
             pending = null;
+            loadFailed = true;
             DataFileUtil.backupCorrupted(file, logger, failure);
         }
     }

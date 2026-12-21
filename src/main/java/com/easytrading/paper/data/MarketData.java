@@ -70,6 +70,7 @@ public class MarketData {
     private long totalSales = 0L;
     private final Path file;
     private final Logger logger;
+    private boolean loadFailed;
 
     public MarketData(Path dataFolder) {
         this(dataFolder, Logger.getLogger(MarketData.class.getName()));
@@ -280,6 +281,7 @@ public class MarketData {
             totalSales = root.has("totalSales") ? Math.max(0L, root.get("totalSales").getAsLong()) : 0L;
             listings.clear();
             purchaseOrders.clear();
+            boolean corruptEntry = false;
             if (root.has("listings")) {
                 JsonArray arr = root.getAsJsonArray("listings");
                 for (JsonElement el : arr) {
@@ -298,6 +300,7 @@ public class MarketData {
                         // One corrupt entry must not prevent the remaining
                         // listings from loading.
                         logger.warning("Skipping corrupt market listing: " + entryFailure.getMessage());
+                        corruptEntry = true;
                     }
                 }
             }
@@ -328,6 +331,7 @@ public class MarketData {
                     } catch (Exception entryFailure) {
                         // Skip only the malformed order and continue loading.
                         logger.warning("Skipping corrupt market purchase order: " + entryFailure.getMessage());
+                        corruptEntry = true;
                     }
                 }
             }
@@ -341,14 +345,25 @@ public class MarketData {
             if (nextPurchaseOrderId <= maxOrderId || nextPurchaseOrderId <= 0) {
                 nextPurchaseOrderId = maxOrderId == Integer.MAX_VALUE ? Integer.MAX_VALUE : maxOrderId + 1;
             }
+            if (corruptEntry) {
+                loadFailed = true;
+                DataFileUtil.backupCorrupted(file, logger,
+                        new IllegalArgumentException("one or more market entries could not be decoded"));
+            }
         } catch (Exception e) {
             listings.clear();
             purchaseOrders.clear();
             nextId = 1;
             nextPurchaseOrderId = 1;
             totalSales = 0L;
+            loadFailed = true;
             DataFileUtil.backupCorrupted(file, logger, e);
         }
+    }
+
+    /** A corrupt market file can contain items and reserved funds; never start empty. */
+    public synchronized boolean hasLoadFailure() {
+        return loadFailed;
     }
 
     private ItemStack readItemStack(JsonObject obj) {

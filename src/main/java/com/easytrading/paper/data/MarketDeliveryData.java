@@ -36,6 +36,7 @@ public class MarketDeliveryData {
     private final Set<String> transactionIds = new HashSet<>();
     private final Path file;
     private final Logger logger;
+    private boolean loadFailed;
 
     public MarketDeliveryData(Path dataFolder) {
         this(dataFolder, Logger.getLogger(MarketDeliveryData.class.getName()));
@@ -115,6 +116,22 @@ public class MarketDeliveryData {
         return items != null && !items.isEmpty();
     }
 
+    /** Removes one queued stack equal to {@code stack}; used to roll back a failed commit. */
+    public synchronized boolean removeOne(UUID playerId, ItemStack stack) {
+        if (playerId == null || !isValidStack(stack)) return false;
+        List<ItemStack> items = deliveries.get(playerId);
+        if (items == null) return false;
+        for (int i = 0; i < items.size(); i++) {
+            ItemStack queued = items.get(i);
+            if (queued.isSimilar(stack) && queued.getAmount() == stack.getAmount()) {
+                items.remove(i);
+                if (items.isEmpty()) deliveries.remove(playerId);
+                return true;
+            }
+        }
+        return false;
+    }
+
     public synchronized void load() {
         if (!Files.exists(file)) return;
         try {
@@ -166,6 +183,7 @@ public class MarketDeliveryData {
             transactionIds.clear();
             transactionIds.addAll(loadedTransactionIds);
             if (corruptEntry) {
+                loadFailed = true;
                 DataFileUtil.backupCorrupted(file, logger,
                         new IllegalArgumentException("one or more delivery entries could not be decoded"));
             }
@@ -173,8 +191,14 @@ public class MarketDeliveryData {
             // Do not allow onDisable()/autosave to silently replace a damaged
             // delivery queue with an empty file. Keep a recoverable copy first.
             deliveries.clear();
+            loadFailed = true;
             DataFileUtil.backupCorrupted(file, logger, e);
         }
+    }
+
+    /** A corrupt delivery queue must never be replaced with an empty queue. */
+    public synchronized boolean hasLoadFailure() {
+        return loadFailed;
     }
 
     public synchronized boolean save() {
