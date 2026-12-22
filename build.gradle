@@ -7,11 +7,15 @@ plugins {
 
 group = 'com.easytrading'
 
-def mcVersion = project.findProperty('mc_version') ?: '1.21.x'
+def mcVersion = project.findProperty('mc_version') ?: '26.3'
 def releasePeriod = project.findProperty('release_period') ?: '12.26'
 def releaseIteration = project.findProperty('release_iteration') ?: '01'
 def modVersion = project.findProperty('mod_version') ?: "${mcVersion}-${releasePeriod}.${releaseIteration}"
 def platformTarget = (project.findProperty('platform_target') ?: 'universal').toString().toLowerCase(Locale.ROOT)
+def legacy21 = mcVersion == '1.21.x'
+def paperApiVersion = project.findProperty('paper_api_version') ?: '26.3.build.277-stable'
+def foliaApiVersion = project.findProperty('folia_api_version') ?: '26.3.build.31-stable'
+def apiVersion = mcVersion == '1.21.x' ? '1.21' : mcVersion
 version = modVersion
 
 base {
@@ -22,7 +26,7 @@ base {
 
 java {
     toolchain {
-        languageVersion = JavaLanguageVersion.of(21)
+        languageVersion = JavaLanguageVersion.of(legacy21 ? 21 : 25)
     }
 }
 
@@ -35,16 +39,29 @@ repositories {
 }
 
 dependencies {
-    if (platformTarget == 'folia') {
-        compileOnly 'dev.folia:folia-api:1.21.11-R0.1-SNAPSHOT'
+    def adventureVersion = legacy21 ? '4.17.0' : '5.2.0'
+    if (legacy21) {
+        if (platformTarget == 'folia') {
+            compileOnly 'dev.folia:folia-api:1.21.11-R0.1-SNAPSHOT'
+        } else {
+            compileOnly 'org.spigotmc:spigot-api:1.21.1-R0.1-SNAPSHOT'
+        }
     } else {
-        compileOnly 'org.spigotmc:spigot-api:1.21.1-R0.1-SNAPSHOT'
+        if (platformTarget == 'folia') {
+            compileOnly "dev.folia:folia-api:${foliaApiVersion}"
+        } else {
+            compileOnly "io.papermc.paper:paper-api:${paperApiVersion}"
+        }
     }
     compileOnly 'com.github.MilkBowl:VaultAPI:1.7.1'
-    implementation 'net.kyori:adventure-api:4.17.0'
-    implementation 'net.kyori:adventure-text-serializer-legacy:4.17.0'
-    implementation 'net.kyori:adventure-text-serializer-plain:4.17.0'
-    implementation 'net.kyori:adventure-platform-bukkit:4.3.3'
+    implementation "net.kyori:adventure-api:${adventureVersion}"
+    implementation "net.kyori:adventure-text-serializer-legacy:${adventureVersion}"
+    implementation "net.kyori:adventure-text-serializer-plain:${adventureVersion}"
+    if (legacy21) {
+        implementation 'net.kyori:adventure-platform-bukkit:4.3.3'
+    } else {
+        implementation 'io.github.toxicity188:adventure-platform-bukkit:5.2.0'
+    }
     implementation 'org.bstats:bstats-bukkit:3.2.1'
 
     // Keep the core trade/economy invariants executable without a server.
@@ -99,7 +116,8 @@ processResources {
     filesMatching('plugin.yml') {
         expand(
                 version: project.version,
-                foliaSupported: platformTarget == 'folia' || platformTarget == 'universal'
+                foliaSupported: platformTarget == 'folia' || platformTarget == 'universal',
+                apiVersion: apiVersion
         )
     }
 }

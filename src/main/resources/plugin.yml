@@ -1,7 +1,7 @@
 name: EasyTrading
 version: '${version}'
 main: com.easytrading.paper.EasyTradingPlugin
-api-version: '1.21'
+api-version: '${apiVersion}'
 folia-supported: ${foliaSupported}
 description: A comprehensive economy and trading plugin for Minecraft servers
 authors:

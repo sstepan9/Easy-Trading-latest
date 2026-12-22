@@ -15,8 +15,8 @@ EasyTrading is a Minecraft server plugin for player-to-player trading and an in-
 
 ## Requirements
 
-- Java 21
-- A Minecraft 1.21.x server
+- Java 25
+- A Paper 26.3 server
 - Paper is the primary target. Folia builds are also supported.
 - Vault is optional; install it if you want EasyTrading balances exposed through the Vault economy API.
 
@@ -94,10 +94,10 @@ On Linux or macOS:
 
 The main plugin jar is written to `build/libs/`. The build also includes the companion Russian localization add-on.
 
-By default, the build targets the universal plugin and forms the version from the Minecraft version, the current month and year, and release iteration `01`. For example, to build the `11.26.01` release explicitly:
+By default, the build targets the universal plugin and forms the version from the Minecraft version, the current month and year, and release iteration `01`. The current build targets Minecraft 26.3:
 
 ```powershell
-.\gradlew.bat clean build -Pmc_version=1.21.x -Prelease_period=11.26 -Prelease_iteration=01
+.\gradlew.bat clean build -Pmc_version=26.3 -Prelease_period=12.26 -Prelease_iteration=01
 ```
 
 Choose a platform target with `-Pplatform_target=universal`, `-Pplatform_target=folia`, or `-Pplatform_target=bukkit`.
