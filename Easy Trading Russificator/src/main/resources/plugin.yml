@@ -1,9 +1,9 @@
 name: EasyTradingRussificator
 version: '${version}'
 main: com.easytrading.russificator.EasyTradingRussificatorPlugin
-api-version: '1.21'
+api-version: '${apiVersion}'
 folia-supported: true
-description: Official Russian localization addon for EasyTrading on Paper/Folia 1.21.x
+description: Official Russian localization addon for EasyTrading on Paper/Folia
 authors:
   - EasyTrading
 depend:

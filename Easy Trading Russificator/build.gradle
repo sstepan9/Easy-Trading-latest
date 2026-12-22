@@ -4,6 +4,9 @@ plugins {
 
 group = 'com.easytrading'
 version = rootProject.version
+def paperApiVersion = project.findProperty('paper_api_version') ?: '26.3.build.277-stable'
+def apiVersion = project.findProperty('api_version') ?: '26.3'
+def legacy21 = (project.findProperty('mc_version') ?: '26.3') == '1.21.x'
 
 base {
     archivesName = 'EasyTrading-Russificator'
@@ -11,7 +14,7 @@ base {
 
 java {
     toolchain {
-        languageVersion = JavaLanguageVersion.of(21)
+        languageVersion = JavaLanguageVersion.of(legacy21 ? 21 : 25)
     }
 }
 
@@ -23,7 +26,9 @@ repositories {
 
 dependencies {
     compileOnly project(':')
-    compileOnly 'org.spigotmc:spigot-api:1.21.1-R0.1-SNAPSHOT'
+    compileOnly legacy21
+            ? 'org.spigotmc:spigot-api:1.21.1-R0.1-SNAPSHOT'
+            : "io.papermc.paper:paper-api:${paperApiVersion}"
 }
 
 tasks.withType(JavaCompile).configureEach {
@@ -32,6 +37,6 @@ tasks.withType(JavaCompile).configureEach {
 
 processResources {
     filesMatching('plugin.yml') {
-        expand(version: project.version)
+        expand(version: project.version, apiVersion: legacy21 ? '1.21' : apiVersion)
     }
 }
